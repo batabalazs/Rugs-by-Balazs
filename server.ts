@@ -21,7 +21,47 @@ const META_FILE = path.join(DATA_DIR, 'sync.meta.json');
 const BACKUPS_DIR = path.join(DATA_DIR, 'backups');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 
-for (const dir of [DATA_DIR, BACKUPS_DIR, UPLOADS_DIR]) {
+// Built-in patch overlay directories (strictly separated from project data, uploads, backups & .env)
+const BASE_APP_VERSION = '1.0.0';
+const ACTIVE_PATCH_DIR = path.join(DATA_DIR, 'app-patch');
+const PATCH_BACKUPS_DIR = path.join(DATA_DIR, 'patch-backups');
+const PATCH_HISTORY_FILE = path.join(DATA_DIR, 'patches.history.json');
+const MAX_PATCH_BACKUPS = 3;
+const MAX_PATCH_FILE_COUNT = 250;
+const MAX_PATCH_SINGLE_FILE_BYTES = 12 * 1024 * 1024;
+const MAX_PATCH_TOTAL_BYTES = 40 * 1024 * 1024;
+const PATCH_FORMAT = 'rbb-patch-v1';
+const PATCH_ALLOWED_EXTENSIONS = new Set([
+  '.html',
+  '.js',
+  '.mjs',
+  '.css',
+  '.svg',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.ico',
+  '.json',
+  '.webmanifest',
+  '.woff',
+  '.woff2',
+  '.txt',
+]);
+const PATCH_BLOCKED_SEGMENTS = new Set([
+  'data',
+  'uploads',
+  'backups',
+  'app-patch',
+  'patch-backups',
+  'node_modules',
+  'electron',
+  'dist-server',
+  'release',
+  '.git',
+]);
+
+for (const dir of [DATA_DIR, BACKUPS_DIR, UPLOADS_DIR, PATCH_BACKUPS_DIR]) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
@@ -602,13 +642,410 @@ async function performNasSync(): Promise<{
   }
 }
 
+// ---------------------------------------------------------------------------
+// Built-in Patch Installation Engine (safe overlay; never touches data or .env)
+// ---------------------------------------------------------------------------
+interface PatchHistoryEntry {
+  id: string;
+  version: string;
+  title: string;
+  description: string;
+  releasedAt: string;
+  installedAt: string;
+  fileCount: number;
+  totalBytes: number;
+  action: 'install' | 'rollback' | 'reset';
+}
+
+interface PatchHistoryStore {
+  active: PatchHistoryEntry | null;
+  entries: PatchHistoryEntry[];
+}
+
+function parseSemverParts(ver: string): [number, number, number] | null {
+  const m = /^(\d{1,4})\.(\d{1,4})\.(\d{1,4})(?:-[a-zA-Z0-9.-]+)?$/.exec(ver.trim());
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function compareSemver(a: string, b: string): number | null {
+  const pa = parseSemverParts(a);
+  const pb = parseSemverParts(b);
+  if (!pa || !pb) return null;
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+function isSafePatchRelPath(rawPath: string): boolean {
+  if (typeof rawPath !== 'string' || rawPath.length === 0 || rawPath.length > 180) return false;
+  if (rawPath.includes('\0') || rawPath.includes('\\') || rawPath.startsWith('/')) return false;
+  if (/^[a-zA-Z]:/.test(rawPath)) return false;
+
+  const segments = rawPath.split('/');
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..') return false;
+    if (/[\x00-\x1f<>:"|?*]/.test(seg)) return false;
+    const lowerSeg = seg.toLowerCase();
+    if (lowerSeg.startsWith('.env') || lowerSeg.includes('workshop.db') || lowerSeg.includes('sync.meta')) {
+      return false;
+    }
+    if (PATCH_BLOCKED_SEGMENTS.has(lowerSeg)) return false;
+  }
+
+  const lowerFull = rawPath.toLowerCase();
+  if (
+    lowerFull === 'server.ts' ||
+    lowerFull === 'package.json' ||
+    lowerFull === 'package-lock.json' ||
+    lowerFull === '__rbb_meta.json'
+  ) {
+    return false;
+  }
+
+  const ext = path.posix.extname(lowerFull);
+  return PATCH_ALLOWED_EXTENSIONS.has(ext);
+}
+
+function loadPatchHistory(): PatchHistoryStore {
+  try {
+    if (fs.existsSync(PATCH_HISTORY_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(PATCH_HISTORY_FILE, 'utf8')) as Partial<PatchHistoryStore>;
+      return {
+        active: parsed.active ?? null,
+        entries: Array.isArray(parsed.entries) ? parsed.entries.slice(0, 50) : [],
+      };
+    }
+  } catch {
+    // Recreate cleanly on malformed history file
+  }
+  return { active: null, entries: [] };
+}
+
+function savePatchHistory(store: PatchHistoryStore): void {
+  atomicWriteJson(PATCH_HISTORY_FILE, {
+    active: store.active,
+    entries: store.entries.slice(0, 50),
+  });
+}
+
+function hasValidActivePatch(): boolean {
+  const indexHtml = path.join(ACTIVE_PATCH_DIR, 'index.html');
+  return fs.existsSync(indexHtml);
+}
+
+function listPatchSnapshots(): string[] {
+  if (!fs.existsSync(PATCH_BACKUPS_DIR)) return [];
+  return fs
+    .readdirSync(PATCH_BACKUPS_DIR)
+    .filter((name) => /^snapshot-\d+/.test(name))
+    .map((name) => {
+      const full = path.join(PATCH_BACKUPS_DIR, name);
+      try {
+        return { name, stat: fs.statSync(full) };
+      } catch {
+        return null;
+      }
+    })
+    .filter((item): item is { name: string; stat: fs.Stats } => Boolean(item && item.stat.isDirectory()))
+    .sort((a, b) => b.name.localeCompare(a.name))
+    .map((item) => item.name);
+}
+
+function prunePatchBackups(): void {
+  const snapshots = listPatchSnapshots();
+  for (const oldName of snapshots.slice(MAX_PATCH_BACKUPS)) {
+    const target = path.resolve(PATCH_BACKUPS_DIR, oldName);
+    if (target.startsWith(PATCH_BACKUPS_DIR + path.sep)) {
+      fs.rmSync(target, { recursive: true, force: true });
+    }
+  }
+}
+
+function readSnapshotMeta(snapshotName: string): PatchHistoryEntry | null {
+  const metaPath = path.resolve(PATCH_BACKUPS_DIR, snapshotName, '__rbb_meta.json');
+  if (!metaPath.startsWith(PATCH_BACKUPS_DIR + path.sep) || !fs.existsSync(metaPath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(metaPath, 'utf8')) as PatchHistoryEntry;
+  } catch {
+    return null;
+  }
+}
+
+function swapDirectorySafe(stagingDir: string, targetDir: string, backupDir: string | null): void {
+  if (fs.existsSync(targetDir)) {
+    if (backupDir) {
+      try {
+        fs.renameSync(targetDir, backupDir);
+      } catch {
+        fs.cpSync(targetDir, backupDir, { recursive: true, force: true });
+        fs.rmSync(targetDir, { recursive: true, force: true });
+      }
+    } else {
+      fs.rmSync(targetDir, { recursive: true, force: true });
+    }
+  }
+
+  try {
+    fs.renameSync(stagingDir, targetDir);
+  } catch {
+    fs.cpSync(stagingDir, targetDir, { recursive: true, force: true });
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+  }
+}
+
+function getPatchStatusPayload() {
+  const history = loadPatchHistory();
+  const patchActive = hasValidActivePatch();
+  const snapshots = listPatchSnapshots();
+  const latestSnapshotMeta = snapshots.length > 0 ? readSnapshotMeta(snapshots[0]) : null;
+  return {
+    baseVersion: BASE_APP_VERSION,
+    activeVersion: patchActive && history.active ? history.active.version : BASE_APP_VERSION,
+    isPatched: patchActive,
+    activePatch: patchActive ? history.active : null,
+    history: history.entries,
+    canRollback: snapshots.length > 0,
+    rollbackTargetVersion: latestSnapshotMeta?.version ?? null,
+    mode: IS_PROD ? 'production' : 'development',
+  };
+}
+
+function installPatchPackage(rawPayload: unknown): { ok: true; status: ReturnType<typeof getPatchStatusPayload>; entry: PatchHistoryEntry } | { ok: false; statusCode: number; error: string } {
+  if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+    return { ok: false, statusCode: 400, error: 'Érvénytelen patch fájl formátum.' };
+  }
+  const pkg = rawPayload as Record<string, unknown>;
+  if (pkg.format !== PATCH_FORMAT) {
+    return { ok: false, statusCode: 400, error: 'Nem kompatibilis patch formátum (várt: rbb-patch-v1).' };
+  }
+  const id = typeof pkg.id === 'string' ? pkg.id.trim() : '';
+  const version = typeof pkg.version === 'string' ? pkg.version.trim() : '';
+  const minBaseVersion = typeof pkg.minBaseVersion === 'string' ? pkg.minBaseVersion.trim() : BASE_APP_VERSION;
+  const title = typeof pkg.title === 'string' ? pkg.title.trim().slice(0, 120) : '';
+  const description = typeof pkg.description === 'string' ? pkg.description.trim().slice(0, 1000) : '';
+  const releasedAt = typeof pkg.releasedAt === 'string' ? pkg.releasedAt.trim() : new Date().toISOString();
+  const files = pkg.files;
+
+  if (!/^[a-zA-Z0-9._-]{3,80}$/.test(id)) {
+    return { ok: false, statusCode: 400, error: 'Érvénytelen patch azonosító.' };
+  }
+  if (!parseSemverParts(version)) {
+    return { ok: false, statusCode: 400, error: 'Érvénytelen patch verziószám (elvárt: X.Y.Z).' };
+  }
+  const compatCmp = compareSemver(minBaseVersion, BASE_APP_VERSION);
+  if (compatCmp === null || compatCmp > 0) {
+    return {
+      ok: false,
+      statusCode: 409,
+      error: `Ez a patch minimum v${minBaseVersion} alapverziót igényel (telepítve: v${BASE_APP_VERSION}).`,
+    };
+  }
+  if (!title) {
+    return { ok: false, statusCode: 400, error: 'Hiányzik a patch címe.' };
+  }
+  if (!Array.isArray(files) || files.length === 0 || files.length > MAX_PATCH_FILE_COUNT) {
+    return { ok: false, statusCode: 400, error: `A patch fájlok száma érvénytelen (1–${MAX_PATCH_FILE_COUNT} fájl engedélyezett).` };
+  }
+
+  const stagingDir = path.resolve(PATCH_BACKUPS_DIR, `.staging-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
+  fs.mkdirSync(stagingDir, { recursive: true });
+
+  let totalBytes = 0;
+  let hasIndexHtml = false;
+  const seenPaths = new Set<string>();
+
+  try {
+    for (const rawFile of files) {
+      if (!rawFile || typeof rawFile !== 'object' || Array.isArray(rawFile)) {
+        throw new Error('Érvénytelen fájl bejegyzés a patch csomagban.');
+      }
+      const f = rawFile as Record<string, unknown>;
+      const relPath = typeof f.path === 'string' ? f.path : '';
+      const encoding = f.encoding === 'base64' ? 'base64' : f.encoding === 'utf8' ? 'utf8' : null;
+      const content = typeof f.content === 'string' ? f.content : null;
+      const expectedSha = typeof f.sha256 === 'string' ? f.sha256.trim().toLowerCase() : '';
+
+      if (!isSafePatchRelPath(relPath)) {
+        throw new Error(`Tiltott vagy nem biztonságos fájlelérési út: ${relPath || '(üres)'}`);
+      }
+      if (seenPaths.has(relPath)) {
+        throw new Error(`Duplikált fájlnév a patch csomagban: ${relPath}`);
+      }
+      seenPaths.add(relPath);
+      if (!encoding || content === null) {
+        throw new Error(`Hiányzó tartalom vagy kódolás: ${relPath}`);
+      }
+      if (!/^[a-f0-9]{64}$/.test(expectedSha)) {
+        throw new Error(`Hiányzó vagy érvénytelen SHA-256 ellenőrzőösszeg: ${relPath}`);
+      }
+
+      const buf = encoding === 'base64' ? Buffer.from(content, 'base64') : Buffer.from(content, 'utf8');
+      if (buf.length > MAX_PATCH_SINGLE_FILE_BYTES) {
+        throw new Error(`Túl nagy fájl a patchben: ${relPath}`);
+      }
+      totalBytes += buf.length;
+      if (totalBytes > MAX_PATCH_TOTAL_BYTES) {
+        throw new Error('A patch teljes mérete meghaladja a 40 MB-os limitet.');
+      }
+
+      const actualSha = crypto.createHash('sha256').update(buf).digest('hex');
+      if (actualSha !== expectedSha) {
+        throw new Error(`Sérült fájl (SHA-256 eltérés): ${relPath}`);
+      }
+
+      const targetPath = path.resolve(stagingDir, relPath);
+      if (!targetPath.startsWith(stagingDir + path.sep)) {
+        throw new Error(`Tiltott célútvonal: ${relPath}`);
+      }
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+      fs.writeFileSync(targetPath, buf);
+
+      if (relPath === 'index.html') hasIndexHtml = true;
+    }
+
+    if (!hasIndexHtml) {
+      throw new Error('A patch csomagból hiányzik az index.html fájl.');
+    }
+
+    const nowIso = new Date().toISOString();
+    const entry: PatchHistoryEntry = {
+      id,
+      version,
+      title,
+      description,
+      releasedAt,
+      installedAt: nowIso,
+      fileCount: files.length,
+      totalBytes,
+      action: 'install',
+    };
+
+    const history = loadPatchHistory();
+    let backupDir: string | null = null;
+    if (hasValidActivePatch()) {
+      backupDir = path.resolve(PATCH_BACKUPS_DIR, `snapshot-${Date.now()}`);
+      const prevMetaPath = path.join(ACTIVE_PATCH_DIR, '__rbb_meta.json');
+      if (history.active && !fs.existsSync(prevMetaPath)) {
+        fs.writeFileSync(prevMetaPath, JSON.stringify(history.active, null, 2), 'utf8');
+      }
+    }
+
+    fs.writeFileSync(path.join(stagingDir, '__rbb_meta.json'), JSON.stringify(entry, null, 2), 'utf8');
+    swapDirectorySafe(stagingDir, ACTIVE_PATCH_DIR, backupDir);
+    prunePatchBackups();
+
+    history.active = entry;
+    history.entries = [entry, ...history.entries].slice(0, 50);
+    savePatchHistory(history);
+
+    return { ok: true, status: getPatchStatusPayload(), entry };
+  } catch (err) {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+    return {
+      ok: false,
+      statusCode: 400,
+      error: err instanceof Error ? err.message : 'Nem sikerült érvényesíteni a patch fájlt.',
+    };
+  }
+}
+
+function rollbackPatchPackage(): { ok: true; status: ReturnType<typeof getPatchStatusPayload> } | { ok: false; statusCode: number; error: string } {
+  const snapshots = listPatchSnapshots();
+  if (snapshots.length === 0) {
+    return { ok: false, statusCode: 404, error: 'Nincs korábbi patch mentés a visszaállításhoz.' };
+  }
+  const latestName = snapshots[0];
+  const snapshotDir = path.resolve(PATCH_BACKUPS_DIR, latestName);
+  if (
+    !snapshotDir.startsWith(PATCH_BACKUPS_DIR + path.sep) ||
+    !fs.existsSync(snapshotDir) ||
+    !fs.existsSync(path.join(snapshotDir, 'index.html'))
+  ) {
+    return { ok: false, statusCode: 404, error: 'A visszaállítási pont nem található vagy sérült.' };
+  }
+
+  const restoredMeta = readSnapshotMeta(latestName);
+  const stagingDir = path.resolve(PATCH_BACKUPS_DIR, `.rollback-${Date.now()}`);
+  fs.cpSync(snapshotDir, stagingDir, { recursive: true, force: true });
+  swapDirectorySafe(stagingDir, ACTIVE_PATCH_DIR, null);
+  fs.rmSync(snapshotDir, { recursive: true, force: true });
+
+  const history = loadPatchHistory();
+  const nowIso = new Date().toISOString();
+  const fallbackEntry: PatchHistoryEntry = restoredMeta
+    ? { ...restoredMeta, installedAt: nowIso, action: 'rollback' }
+    : {
+        id: `rollback-${Date.now()}`,
+        version: BASE_APP_VERSION,
+        title: 'Előző verzió visszaállítva',
+        description: 'Visszaállás a korábbi telepített patch állapotra.',
+        releasedAt: nowIso,
+        installedAt: nowIso,
+        fileCount: 0,
+        totalBytes: 0,
+        action: 'rollback',
+      };
+  history.active = restoredMeta ?? null;
+  history.entries = [fallbackEntry, ...history.entries].slice(0, 50);
+  savePatchHistory(history);
+
+  return { ok: true, status: getPatchStatusPayload() };
+}
+
+function resetPatchToBase(): { ok: true; status: ReturnType<typeof getPatchStatusPayload> } {
+  const history = loadPatchHistory();
+  if (hasValidActivePatch()) {
+    const backupDir = path.resolve(PATCH_BACKUPS_DIR, `snapshot-${Date.now()}`);
+    if (history.active) {
+      fs.writeFileSync(path.join(ACTIVE_PATCH_DIR, '__rbb_meta.json'), JSON.stringify(history.active, null, 2), 'utf8');
+    }
+    try {
+      fs.renameSync(ACTIVE_PATCH_DIR, backupDir);
+    } catch {
+      fs.cpSync(ACTIVE_PATCH_DIR, backupDir, { recursive: true, force: true });
+      fs.rmSync(ACTIVE_PATCH_DIR, { recursive: true, force: true });
+    }
+    prunePatchBackups();
+  }
+  const nowIso = new Date().toISOString();
+  history.active = null;
+  history.entries = [
+    {
+      id: `reset-base-${Date.now()}`,
+      version: BASE_APP_VERSION,
+      title: `Visszaállás alapverzióra (v${BASE_APP_VERSION})`,
+      description: 'A telepített patch eltávolítva; a projektadatok és NAS beállítások érintetlenek.',
+      releasedAt: nowIso,
+      installedAt: nowIso,
+      fileCount: 0,
+      totalBytes: 0,
+      action: 'reset' as const,
+    },
+    ...history.entries,
+  ].slice(0, 50);
+  savePatchHistory(history);
+  return { ok: true, status: getPatchStatusPayload() };
+}
+
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '10mb' }));
+  const standardJsonParser = express.json({ limit: '10mb' });
+  const patchJsonParser = express.json({ limit: '45mb' });
+  app.use((req, res, next) => {
+    if (req.path === '/api/patches/install') {
+      next();
+      return;
+    }
+    standardJsonParser(req, res, next);
+  });
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, mode: IS_PROD ? 'production' : 'development', deviceName: DEVICE_NAME });
+    const history = loadPatchHistory();
+    const version = hasValidActivePatch() && history.active ? history.active.version : BASE_APP_VERSION;
+    res.json({ ok: true, mode: IS_PROD ? 'production' : 'development', deviceName: DEVICE_NAME, version });
   });
 
   app.get('/api/status', (_req, res) => {
@@ -837,6 +1274,76 @@ async function startServer() {
     res.sendFile(localPath);
   });
 
+  // Same-origin guard blocks external websites from posting patches to localhost
+  const requireSameOriginForPatch: express.RequestHandler = (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      try {
+        const originHost = new URL(origin).host;
+        const reqHost = req.headers.host;
+        if (!reqHost || originHost !== reqHost) {
+          res.status(403).json({ error: 'Külső forrásból patch telepítése nem engedélyezett.' });
+          return;
+        }
+      } catch {
+        res.status(403).json({ error: 'Érvénytelen Origin fejléc.' });
+        return;
+      }
+    }
+    next();
+  };
+
+  // Built-in Patch Installation routes (isolated from project DB, uploads & .env)
+  app.get('/api/patches/status', (_req, res) => {
+    try {
+      res.json(getPatchStatusPayload());
+    } catch {
+      res.status(500).json({ error: 'Nem sikerült lekérdezni a patch állapotot.' });
+    }
+  });
+
+  app.post('/api/patches/install', requireSameOriginForPatch, patchJsonParser, (req, res) => {
+    try {
+      const result = installPatchPackage(req.body);
+      if (!result.ok) {
+        res.status(result.statusCode).json({ error: result.error });
+        return;
+      }
+      res.json({
+        ok: true,
+        entry: result.entry,
+        status: result.status,
+      });
+    } catch (err) {
+      console.error('Patch install error:', err);
+      res.status(500).json({ error: 'Váratlan hiba történt a patch telepítése közben.' });
+    }
+  });
+
+  app.post('/api/patches/rollback', requireSameOriginForPatch, (_req, res) => {
+    try {
+      const result = rollbackPatchPackage();
+      if (!result.ok) {
+        res.status(result.statusCode).json({ error: result.error });
+        return;
+      }
+      res.json({ ok: true, status: result.status });
+    } catch (err) {
+      console.error('Patch rollback error:', err);
+      res.status(500).json({ error: 'Nem sikerült visszaállítani az előző patch verziót.' });
+    }
+  });
+
+  app.post('/api/patches/reset-base', requireSameOriginForPatch, (_req, res) => {
+    try {
+      const result = resetPatchToBase();
+      res.json({ ok: true, status: result.status });
+    } catch (err) {
+      console.error('Patch reset error:', err);
+      res.status(500).json({ error: 'Nem sikerült visszaállni az alapverzióra.' });
+    }
+  });
+
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -846,8 +1353,37 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.env.STATIC_DIR || path.join(__dirname, 'dist'));
-    app.use(express.static(distDir));
+    const noCacheHtml = (res: express.Response, filePath: string) => {
+      if (filePath.endsWith('.html') || filePath.endsWith('sw.js') || filePath.endsWith('manifest.webmanifest')) {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      }
+    };
+
+    // Serve installed overlay patch first (keeps data/, uploads/, backups/ and .env untouched)
+    app.use((req, res, next) => {
+      if (req.path.startsWith('/api') || req.path === '/__rbb_meta.json' || !hasValidActivePatch()) {
+        next();
+        return;
+      }
+      express.static(ACTIVE_PATCH_DIR, {
+        index: false,
+        setHeaders: noCacheHtml,
+      })(req, res, next);
+    });
+
+    app.use(
+      express.static(distDir, {
+        setHeaders: noCacheHtml,
+      })
+    );
+
     app.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => {
+      const patchedIndex = path.join(ACTIVE_PATCH_DIR, 'index.html');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      if (fs.existsSync(patchedIndex)) {
+        res.sendFile(patchedIndex);
+        return;
+      }
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

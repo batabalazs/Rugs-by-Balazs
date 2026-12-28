@@ -167,6 +167,29 @@ export interface SyncResult {
   state?: WorkshopState;
 }
 
+export interface PatchHistoryEntry {
+  id: string;
+  version: string;
+  title: string;
+  description: string;
+  releasedAt: string;
+  installedAt: string;
+  fileCount: number;
+  totalBytes: number;
+  action: 'install' | 'rollback' | 'reset';
+}
+
+export interface PatchStatus {
+  baseVersion: string;
+  activeVersion: string;
+  isPatched: boolean;
+  activePatch: PatchHistoryEntry | null;
+  history: PatchHistoryEntry[];
+  canRollback: boolean;
+  rollbackTargetVersion: string | null;
+  mode: 'production' | 'development';
+}
+
 export interface WorkshopState {
   projects: Project[];
   orders: Order[];

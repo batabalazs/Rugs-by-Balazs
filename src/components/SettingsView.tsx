@@ -13,6 +13,7 @@ import {
 import type { ServerStatus, WorkshopSettings, WorkshopState } from '../types/workshop';
 import { formatHuDateTime } from '../utils/format';
 import { PWAInstallButton } from './PWAInstallButton';
+import { PatchInstallationCard } from './PatchInstallationCard';
 
 interface SettingsViewProps {
   settings: WorkshopSettings;
@@ -376,6 +377,9 @@ export function SettingsView({
           </button>
         </div>
       </section>
+
+      {/* Built-in Patch Installation */}
+      <PatchInstallationCard />
     </div>
   );
 }

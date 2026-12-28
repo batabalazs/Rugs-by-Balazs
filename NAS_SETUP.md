@@ -54,3 +54,18 @@ Add meg benne a `NAS_SYNC_DIR` (pl. `Z:\RugsByBalazs` vagy Synology Drive mappa)
 - **Telepítővel (`.exe` / `.dmg`):** semmi extra nem kell — a futtatókörnyezet benne van a telepítőben.
 - **Forráskódból (`start-pc.bat` / `start-pc.sh`):** **Node.js 22+** ajánlott (`https://nodejs.org`).
 - A Synology NAS-on semmilyen Docker vagy alkalmazás telepítése nem szükséges — csak egy közös mappa (vagy WebDAV).
+
+## Beépített Patch telepítés (frissítés újratelepítés nélkül)
+
+Miután ez a verzió telepítve van a gépen, minden későbbi felületi módosítás, új funkció és hibajavítás `.rbbpatch.json` frissítőfájlként érkezik — **nem kell újratelepíteni vagy újrafordítani az alkalmazást**.
+
+1. Nyisd meg az alkalmazásban a **Beállítások → Patch telepítés** szekciót.
+2. Húzd be vagy válaszd ki a `.rbbpatch.json` fájlt.
+3. Ellenőrizd az előnézetet (verziószám, fájldarab, kompatibilitás), majd kattints a **Patch telepítése** gombra.
+4. Kattints az **Újratöltés most** gombra — az új verzió azonnal aktív lesz.
+5. Bármikor egy kattintással visszaléphetsz a **Visszaállítás előzőre** vagy a **Visszaállás alapverzióra** gombbal.
+
+A patch rendszer külön rétegbe (`data/app-patch/`) telepít, SHA-256 ellenőrzéssel, így a **`workshop.db.json`**, a feltöltött képek, a biztonsági mentések és a **`.env`** Synology NAS szinkron beállítások **soha nem íródnak felül és nem törlődnek**.
+
+*Fejlesztői patch csomagolás:* `npm run build && npm run make-patch -- --version 1.1.0 --title "Frissítés neve" --description "Rövid leírás"`
+
