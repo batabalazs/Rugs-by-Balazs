@@ -4,6 +4,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
+import { execFile } from 'child_process';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -859,9 +860,31 @@ async function startServer() {
   }
 
   const bindHost = process.env.BIND_HOST || '0.0.0.0';
-  app.listen(PORT, bindHost, () => {
-    console.log(`Rugs by Balázs (${DEVICE_NAME}) running locally on http://localhost:${PORT}`);
+  const server = app.listen(PORT, bindHost, () => {
+    const localUrl = `http://localhost:${PORT}`;
+    console.log(`Rugs by Balázs (${DEVICE_NAME}) running locally on ${localUrl}`);
     console.log(`Local cache: ${DATA_DIR} | NAS Sync Mode: ${getSyncMode()}`);
+    if (process.env.OPEN_BROWSER === '1') {
+      try {
+        if (process.platform === 'win32') {
+          execFile('rundll32.exe', ['url.dll,FileProtocolHandler', localUrl], () => {});
+        } else if (process.platform === 'darwin') {
+          execFile('open', [localUrl], () => {});
+        } else {
+          execFile('xdg-open', [localUrl], () => {});
+        }
+      } catch {
+        // Ignore browser auto-launch failures; URL is printed above.
+      }
+    }
+  });
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`Port ${PORT} is already in use. Open http://localhost:${PORT} in your browser or close the existing server window.`);
+    } else {
+      console.error('Server listen error:', err.message);
+    }
+    process.exit(1);
   });
 }
 
