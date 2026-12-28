@@ -35,6 +35,22 @@ NAS_WEBDAV_PASS="jelszo"
    - **macOS / Linux:** `./start-pc.sh`
 5. Nyisd meg a `http://localhost:3000` címet (és opcionálisan kattints a **Telepítés** gombra, hogy külön asztali ablakban nyíljon meg!).
 
-## Követelmények a PC-ken
-- **Node.js 22+** telepítve (`https://nodejs.org`)
+## Valódi Windows (.exe) / macOS (.dmg) telepítő készítése
+
+Az alkalmazáshoz kész Electron csomagolás és automatikus GitHub Actions build tartozik (`.github/workflows/build-installer.yml`), így **nem kell Node.js-t telepíteni** a műhelygépekre:
+
+1. Töltsd fel a projektet GitHub-ra (az AI Studio **GitHub** gombjával).
+2. A GitHub repo-ban nyisd meg az **Actions** fület → **Build Desktop Installers (Windows & macOS)**.
+3. A build lefutása után (~2–3 perc) töltsd le az elkészült telepítőt az **Artifacts** részből:
+   - **Windows:** `Rugs-by-Balazs-Windows-Installer` (`Setup .exe` — Asztal + Start menü parancsikonnal)
+   - **macOS:** `Rugs-by-Balazs-macOS-Installer` (`.dmg`)
+4. Első indítás után a Synology NAS szinkron `.env` beállítófájlja automatikusan létrejön itt:
+   - **Windows:** `%APPDATA%\Rugs by Balázs\.env`
+   - **macOS:** `~/Library/Application Support/Rugs by Balázs/.env`
+
+Add meg benne a `NAS_SYNC_DIR` (pl. `Z:\RugsByBalazs` vagy Synology Drive mappa) vagy `NAS_WEBDAV_URL` értékeket, majd indítsd újra az appot.
+
+## Követelmények
+- **Telepítővel (`.exe` / `.dmg`):** semmi extra nem kell — a futtatókörnyezet benne van a telepítőben.
+- **Forráskódból (`start-pc.bat` / `start-pc.sh`):** **Node.js 22+** ajánlott (`https://nodejs.org`).
 - A Synology NAS-on semmilyen Docker vagy alkalmazás telepítése nem szükséges — csak egy közös mappa (vagy WebDAV).

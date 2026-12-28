@@ -1,0 +1,65 @@
+name: Build Desktop Installers (Windows & macOS)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build-installers:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: Rugs-by-Balazs-Windows-Installer
+            file_glob: release/*.exe
+          - os: macos-latest
+            artifact_name: Rugs-by-Balazs-macOS-Installer
+            file_glob: release/*.dmg
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build web frontend
+        run: npm run build
+
+      - name: Bundle local backend server
+        run: npx esbuild server.ts --bundle --platform=node --format=esm --outfile=dist-server/server.mjs --external:vite --external:express --external:dotenv --external:fsevents
+
+      - name: Install Electron builder tools
+        run: npm install --no-save electron electron-builder
+
+      - name: Set Electron main entry for installer package
+        shell: node {0}
+        run: |
+          const fs = require('fs');
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          pkg.main = 'electron/main.cjs';
+          delete pkg.type;
+          fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2));
+
+      - name: Build native installer
+        run: npx electron-builder --config electron-builder.json --publish never
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.file_glob }}
+          if-no-files-found: error

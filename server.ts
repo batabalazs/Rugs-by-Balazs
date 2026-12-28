@@ -844,7 +844,7 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
+    const distDir = path.resolve(process.env.STATIC_DIR || path.join(__dirname, 'dist'));
     app.use(express.static(distDir));
     app.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
@@ -858,7 +858,8 @@ async function startServer() {
     }, 30000).unref();
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const bindHost = process.env.BIND_HOST || '0.0.0.0';
+  app.listen(PORT, bindHost, () => {
     console.log(`Rugs by Balázs (${DEVICE_NAME}) running locally on http://localhost:${PORT}`);
     console.log(`Local cache: ${DATA_DIR} | NAS Sync Mode: ${getSyncMode()}`);
   });
